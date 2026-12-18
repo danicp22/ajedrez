@@ -96,7 +96,6 @@ aside h2{font-size:16px;margin:0 0 8px}
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/chess.js@0.10.3/chess.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -110,7 +109,7 @@ const es=s=>String(s).replace(/[KQRBN]/g,c=>({K:'R',Q:'D',R:'T',B:'A',N:'C'})[c]
 const store={get(k){try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
 
 const game=new Chess();
-let st=null,isHost=false,code=null,peer=null,conn=null,connected=false,retry=null;
+let st=null,isHost=false,code=null,connected=false;
 let sel=null,targets=[],promoMove=null,confirm=null,confirmT=null;
 
 const myColor=()=>!st?null:isHost?st.hostColor:(st.hostColor==='w'?'b':'w');
@@ -149,7 +148,8 @@ function drawSide(){
   const turn=st&&!st.result&&!game.game_over()?game.turn():null,mine=myColor();
   let s,sub='';
   if(!code){s='Crea una partida o únete a una'}
-  else if(!connected){s=isHost?'Esperando a tu amigo…':'Conectando con tu amigo…';sub=isHost?'Cuando entre con el código, empezáis.':'Si tarda, revisa que el código sea correcto y que tu amigo tenga la página abierta.'}
+  else if(!st){s='Buscando la partida…';sub='Si tarda, revisa que el código sea correcto y que tu amigo haya creado la partida.'}
+  else if(isHost&&!friend&&!st.moves.length&&!st.result){s='Esperando a tu amigo…';sub='Puedes ir moviendo: cuando entre con el código verá la partida.'}
   else if(st.result){s=st.result;sub='Podéis jugar la revancha cuando queráis.'}
   else{s=mine===turn?'Te toca':'Le toca a tu amigo';if(game.in_check())s+=' · ¡jaque!';if(mine!==turn)sub='Su jugada te aparecerá aquí sola.'}
   $('status').textContent=s;$('sub').textContent=sub;
@@ -159,13 +159,13 @@ function drawSide(){
 
   const seat=c=>{
     const who=!st?'':c===mine?'Tú':'Tu amigo';
-    return `<div class="pl ${turn===c&&connected?'turn':''}"><span class="dot" style="background:${c==='w'?'#fffaf0':'#1b120c'}"></span><span class="nm">${who} <small>· ${c==='w'?'Blancas':'Negras'}</small></span></div>`;
+    return `<div class="pl ${turn===c&&st?'turn':''}"><span class="dot" style="background:${c==='w'?'#fffaf0':'#1b120c'}"></span><span class="nm">${who} <small>· ${c==='w'?'Blancas':'Negras'}</small></span></div>`;
   };
   $('players').innerHTML=mine==='b'?seat('w')+seat('b'):seat('b')+seat('w');
   $('players').hidden=!code;
 
   let a='';
-  if(st&&connected){
+  if(st){
     if(!st.result&&!game.game_over())a+=`<button class="btn alt" data-act="resign">${confirm==='resign'?'¿Seguro? Pulsa otra vez':'Rendirse'}</button>`;
     const over=st.result||game.game_over();
     a+=`<button class="btn ${over?'':'alt'}" data-act="rematch">${confirm==='rematch'?'¿Seguro? Pulsa otra vez':over?'Revancha (cambiáis de color)':'Empezar de nuevo'}</button>`;
@@ -190,7 +190,7 @@ function save(next,send=true){
   st=next;sel=null;targets=[];
   store.set('ajedrez-partida',{code,isHost,st});
   render();
-  if(send&&conn&&connected)conn.send({t:'state',st});
+  if(send&&code)publish({t:'state',st});
 }
 function receive(msg){
   if(!msg||msg.t!=='state'||!msg.st||typeof msg.st.fen!=='string')return;
@@ -225,70 +225,48 @@ function ask(kind,fn){
   confirm=kind;clearTimeout(confirmT);confirmT=setTimeout(()=>{confirm=null;drawSide()},4000);drawSide();
 }
 
-// --- conexión (PeerJS) ---
-function attach(c){
-  if(conn&&conn!==c){try{conn.close()}catch(e){}}
-  conn=c;
-  c.on('open',()=>{
-    connected=true;clearTimeout(retry);net('Conectado con tu amigo',true);
-    if(isHost)c.send({t:'state',st});
-    render();
-  });
-  c.on('data',receive);
-  const lost=()=>{
-    if(conn!==c)return;
-    connected=false;render();
-    net(isHost?'Tu amigo se ha desconectado. Esperando a que vuelva…':'Se perdió la conexión. Reintentando…');
-    if(!isHost)retry=setTimeout(joinPeer,3000);
-  };
-  c.on('close',lost);c.on('error',lost);
-}
-function makePeer(id){
-  const opts=window.PEER_OPTS||{};
-  return id?new Peer(id,opts):new Peer(opts);
-}
-function hostPeer(){
-  if(peer)peer.destroy();
-  peer=makePeer(PREFIX+code);
-  net('Abriendo la partida…');
-  peer.on('open',()=>{net('Partida abierta. Esperando a tu amigo…');render()});
-  peer.on('connection',c=>attach(c));
-  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
-  peer.on('error',e=>{
-    if(e.type==='unavailable-id'){net('Ese código ya está en uso. Reintentando…');setTimeout(hostPeer,4000)}
-    else if(e.type==='network'||e.type==='server-error'||e.type==='socket-error'){net('No se puede conectar al servidor. Reintentando…');setTimeout(hostPeer,5000)}
+// --- conexión (ntfy.sh, por HTTPS) ---
+const BASE=window.NTFY_BASE||'https://ntfy.sh';
+const MYID=(()=>{let id=store.get('ajedrez-id');if(!id){id=Math.random().toString(36).slice(2,10);store.set('ajedrez-id',id)}return id})();
+let evs=null,friend=false,sendQ=Promise.resolve();
+const topic=()=>'ajedrez-dcp22-'+code;
+function publish(obj,tries=0){
+  sendQ=sendQ.then(()=>fetch(BASE+'/'+topic(),{method:'POST',body:JSON.stringify({...obj,from:MYID})}).then(r=>{
+    if(r.status===429)throw new Error('lim');
+    if(!r.ok)throw new Error('http');
+  })).catch(e=>{
+    net(e.message==='lim'?'Demasiados mensajes seguidos. Reintentando…':'No se pudo enviar. Reintentando…');
+    if(tries<5)setTimeout(()=>publish(obj,tries+1),4000);
   });
 }
-function joinPeer(){
-  clearTimeout(retry);
-  const go=()=>{attach(peer.connect(PREFIX+code,{reliable:true}))};
-  if(peer&&!peer.destroyed&&peer.open)return go();
-  if(peer)peer.destroy();
-  peer=makePeer();
+function onMsg(raw){
+  let m;try{m=JSON.parse(raw)}catch(e){return}
+  if(!m||m.from===MYID)return;
+  if(!friend){friend=true;drawSide()}
+  if(m.t==='join'&&isHost&&st)publish({t:'state',st});
+  if(m.t==='state')receive(m);
+}
+function subscribe(){
+  if(evs)evs.close();
   net('Conectando…');
-  peer.on('open',go);
-  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
-  peer.on('error',e=>{
-    if(e.type==='peer-unavailable'){net('No se encuentra la partida '+code+'. Reintentando…');retry=setTimeout(joinPeer,4000)}
-    else if(e.type==='network'||e.type==='server-error'||e.type==='socket-error'){net('No se puede conectar al servidor. Reintentando…');retry=setTimeout(joinPeer,5000)}
-  });
+  evs=new EventSource(BASE+'/'+topic()+'/sse?since=all');
+  evs.onopen=()=>{connected=true;net('Conectado',true);render()};
+  evs.onmessage=e=>{let d;try{d=JSON.parse(e.data)}catch(x){return}if(d&&d.event==='message'&&typeof d.message==='string')onMsg(d.message)};
+  evs.onerror=()=>{connected=false;net('Se perdió la conexión. Reconectando…');render()};
 }
 
 function begin(c,host,saved){
-  code=c;isHost=host;$('lobby').classList.remove('on');
+  code=c;isHost=host;friend=false;$('lobby').classList.remove('on');
   if(location.hash.slice(1)!==c)history.replaceState(null,'','#'+c);
-  if(host){st=saved&&saved.fen?saved:fresh('w');store.set('ajedrez-partida',{code,isHost,st});hostPeer()}
-  else{st=saved&&saved.fen?saved:fresh('w');joinPeer()}
+  if(host){st=saved&&saved.fen?saved:fresh('w');store.set('ajedrez-partida',{code,isHost,st});subscribe();publish({t:'state',st})}
+  else{st=saved&&saved.fen?saved:null;subscribe();publish({t:'join'})}
   render();
 }
 function exit(){
-  clearTimeout(retry);if(conn)try{conn.close()}catch(e){}
-  if(peer)peer.destroy();
-  peer=conn=null;connected=false;code=null;st=null;isHost=false;
+  if(evs)evs.close();evs=null;connected=false;friend=false;code=null;st=null;isHost=false;
   store.set('ajedrez-partida',null);history.replaceState(null,'',location.pathname+location.search);
   $('lobby').classList.add('on');$('lobbyMsg').textContent='';net('Sin conectar');render();
 }
-
 $('create').addEventListener('click',()=>{
   let c='';const a=new Uint32Array(5);crypto.getRandomValues(a);a.forEach(x=>c+=ABC[x%ABC.length]);
   begin(c,true,null);
