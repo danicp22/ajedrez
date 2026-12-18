@@ -96,6 +96,7 @@ aside h2{font-size:16px;margin:0 0 8px}
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/chess.js@0.10.3/chess.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.4/dist/mqtt.min.js"></script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -225,45 +226,53 @@ function ask(kind,fn){
   confirm=kind;clearTimeout(confirmT);confirmT=setTimeout(()=>{confirm=null;drawSide()},4000);drawSide();
 }
 
-// --- conexión (ntfy.sh, por HTTPS) ---
-const BASE=window.NTFY_BASE||'https://ntfy.sh';
+// --- conexión (MQTT por WebSocket seguro) ---
+const BROKER=window.MQTT_URL||'wss://broker.emqx.io:8084/mqtt';
 const MYID=(()=>{let id=store.get('ajedrez-id');if(!id){id=Math.random().toString(36).slice(2,10);store.set('ajedrez-id',id)}return id})();
-let evs=null,friend=false,sendQ=Promise.resolve();
-const topic=()=>'ajedrez-dcp22-'+code;
-function publish(obj,tries=0){
-  sendQ=sendQ.then(()=>fetch(BASE+'/'+topic(),{method:'POST',body:JSON.stringify({...obj,from:MYID})}).then(r=>{
-    if(r.status===429)throw new Error('lim');
-    if(!r.ok)throw new Error('http');
-  })).catch(e=>{
-    net(e.message==='lim'?'Demasiados mensajes seguidos. Reintentando…':'No se pudo enviar. Reintentando…');
-    if(tries<5)setTimeout(()=>publish(obj,tries+1),4000);
-  });
+let cli=null,friend=false;
+const base=()=>'ajedrez-dcp22/'+code;
+function publish(obj){
+  if(!cli)return;
+  const retain=obj.t==='state';
+  cli.publish(base()+'/'+obj.t,JSON.stringify({...obj,from:MYID}),{qos:1,retain});
 }
-function onMsg(raw){
-  let m;try{m=JSON.parse(raw)}catch(e){return}
-  if(!m||m.from===MYID)return;
+function onMsg(topic,payload){
+  let m;try{m=JSON.parse(payload.toString())}catch(e){return}
+  if(!m||m.from===MYID){if(m&&m.t==='state')receive(m);return}
   if(!friend){friend=true;drawSide()}
-  if(m.t==='join'&&isHost&&st)publish({t:'state',st});
+  if(m.t==='join'&&isHost){publish({t:'hi'})}
+  if(m.t==='join'&&!isHost&&m.from){/* otro invitado */}
   if(m.t==='state')receive(m);
 }
 function subscribe(){
-  if(evs)evs.close();
+  if(cli)try{cli.end(true)}catch(e){}
   net('Conectando…');
-  evs=new EventSource(BASE+'/'+topic()+'/sse?since=all');
-  evs.onopen=()=>{connected=true;net('Conectado',true);render()};
-  evs.onmessage=e=>{let d;try{d=JSON.parse(e.data)}catch(x){return}if(d&&d.event==='message'&&typeof d.message==='string')onMsg(d.message)};
-  evs.onerror=()=>{connected=false;net('Se perdió la conexión. Reconectando…');render()};
+  cli=mqtt.connect(BROKER,{clientId:'ajz_'+MYID+'_'+Math.random().toString(36).slice(2,6),clean:true,reconnectPeriod:2000,connectTimeout:10000});
+  const c=cli;
+  c.on('connect',()=>{
+    if(cli!==c)return;
+    c.subscribe([base()+'/state',base()+'/join',base()+'/hi'],{qos:1},()=>{
+      connected=true;net('Conectado',true);
+      if(isHost&&st)publish({t:'state',st});
+      if(!isHost)publish({t:'join'});
+      render();
+    });
+  });
+  c.on('message',(t,p)=>{if(cli===c)onMsg(t,p)});
+  c.on('offline',()=>{if(cli!==c)return;connected=false;net('Sin conexión. Reconectando…');render()});
+  c.on('reconnect',()=>{if(cli===c)net('Reconectando…')});
+  c.on('error',()=>{if(cli===c)net('Error de conexión. Reintentando…')});
 }
 
 function begin(c,host,saved){
   code=c;isHost=host;friend=false;$('lobby').classList.remove('on');
   if(location.hash.slice(1)!==c)history.replaceState(null,'','#'+c);
-  if(host){st=saved&&saved.fen?saved:fresh('w');store.set('ajedrez-partida',{code,isHost,st});subscribe();publish({t:'state',st})}
-  else{st=saved&&saved.fen?saved:null;subscribe();publish({t:'join'})}
+  if(host){st=saved&&saved.fen?saved:fresh('w');store.set('ajedrez-partida',{code,isHost,st});subscribe()}
+  else{st=saved&&saved.fen?saved:null;subscribe()}
   render();
 }
 function exit(){
-  if(evs)evs.close();evs=null;connected=false;friend=false;code=null;st=null;isHost=false;
+  if(cli)try{cli.end(true)}catch(e){}cli=null;connected=false;friend=false;code=null;st=null;isHost=false;
   store.set('ajedrez-partida',null);history.replaceState(null,'',location.pathname+location.search);
   $('lobby').classList.add('on');$('lobbyMsg').textContent='';net('Sin conectar');render();
 }
