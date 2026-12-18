@@ -233,15 +233,13 @@ let cli=null,friend=false;
 const base=()=>'ajedrez-dcp22/'+code;
 function publish(obj){
   if(!cli)return;
-  const retain=obj.t==='state';
-  cli.publish(base()+'/'+obj.t,JSON.stringify({...obj,from:MYID}),{qos:1,retain});
+  cli.publish(base()+'/'+obj.t,JSON.stringify({...obj,from:MYID}),{qos:1});
 }
 function onMsg(topic,payload){
   let m;try{m=JSON.parse(payload.toString())}catch(e){return}
   if(!m||m.from===MYID){if(m&&m.t==='state')receive(m);return}
   if(!friend){friend=true;drawSide()}
-  if(m.t==='join'&&isHost){publish({t:'hi'})}
-  if(m.t==='join'&&!isHost&&m.from){/* otro invitado */}
+  if(m.t==='join'&&isHost&&st)publish({t:'state',st});
   if(m.t==='state')receive(m);
 }
 function subscribe(){
@@ -251,7 +249,7 @@ function subscribe(){
   const c=cli;
   c.on('connect',()=>{
     if(cli!==c)return;
-    c.subscribe([base()+'/state',base()+'/join',base()+'/hi'],{qos:1},()=>{
+    c.subscribe([base()+'/state',base()+'/join'],{qos:1},()=>{
       connected=true;net('Conectado',true);
       if(isHost&&st)publish({t:'state',st});
       if(!isHost)publish({t:'join'});
